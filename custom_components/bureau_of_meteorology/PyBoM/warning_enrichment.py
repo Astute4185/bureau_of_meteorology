@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import logging
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import json
+import logging
 from time import monotonic
-from typing import Any, TypedDict
+from typing import Any
 
 import aiohttp
 
 from .warning_bulletin import (
+    PUBLIC_FIELDS,
     WarningBulletinError,
     async_get_warning_bulletin,
 )
@@ -21,22 +23,13 @@ from .warning_bulletin import (
 _LOGGER = logging.getLogger(__name__)
 _MAX_CONCURRENT_REQUESTS = 3
 _UNVERSIONED_TTL = 300
-_DETAIL_FIELDS = ("summary", "weather_situation", "warning_url")
-
-
-class _PublicBulletin(TypedDict, total=False):
-    """Only populated text fields safe to publish and cache."""
-
-    summary: str
-    weather_situation: str
-    warning_url: str
 
 
 @dataclass(frozen=True)
 class _CachedBulletin:
     """Store successful details and their retrieval time."""
 
-    detail: _PublicBulletin
+    detail: dict[str, Any]
     fetched_at: float
 
 
@@ -93,14 +86,16 @@ class WarningEnricher:
         ):
             _LOGGER.debug("BOM bulletin revision mismatch for %s", warning_id)
             return None
-        public = _PublicBulletin()
-        # Only publish nonempty optional values; never publish raw HTML.
-        if summary := detail.get("summary"):
-            public["summary"] = summary
-        if situation := detail.get("weather_situation"):
-            public["weather_situation"] = situation
-        if warning_url := detail.get("warning_url"):
-            public["warning_url"] = warning_url
+        # The parser's public contract is the allowlist. Never publish HTML,
+        # image content, empty optional fields or bulletin revision metadata.
+        public = {
+            field: deepcopy(detail[field])
+            for field in PUBLIC_FIELDS
+            if field in detail
+            and detail[field] is not None
+            and detail[field] != ""
+            and detail[field] != []
+        }
         return _CachedBulletin(public, monotonic())
 
     async def async_enrich(
@@ -169,10 +164,10 @@ class WarningEnricher:
                     item["enrichment_status"] = "unavailable"
                 else:
                     item["enrichment_status"] = "complete"
-                    for field in _DETAIL_FIELDS:
+                    for field in PUBLIC_FIELDS:
                         if field in cached.detail:
                             # Preserve any original warning-list attributes.
-                            item.setdefault(field, cached.detail[field])
+                            item.setdefault(field, deepcopy(cached.detail[field]))
                 enriched.append(item)
 
             # Replace the cache only after a successful list refresh; this prunes

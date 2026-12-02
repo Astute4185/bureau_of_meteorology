@@ -315,3 +315,175 @@ async def test_actual_parser_to_enrichment_contract(monkeypatch):
         assert "image_url" not in item
         assert "warning_url" not in item
         assert "AAAA" not in repr(item)
+
+
+@pytest.mark.asyncio
+async def test_expanded_fields_survive_enrichment_and_cached_results(fetch):
+    fetch.side_effect = None
+    additional = {
+        "summary": "Flooding.",
+        "weather_situation": "Rain.",
+        "details": "Regional details.",
+        "safety_advice": "Official advice.",
+        "next_issue": "Tomorrow.",
+        "warning_number": 5,
+        "validity_period": "Until Friday.",
+        "river_heights": [{"location": "Gauge A", "height": 0.0, "unit": "m"}],
+        "reference_links": [{"title": "BOM", "url": "https://www.bom.gov.au/"}],
+        "warning_url": "https://www.bom.gov.au/warning/example",
+    }
+    fetch.return_value = {
+        "issue_time": None,
+        **additional,
+        "images": ["private"],
+        "message": "HTML",
+        "bulletin_text": "raw",
+    }
+    enricher = WarningEnricher()
+    session = MagicMock()
+    payload = {"data": [warning()]}
+    expected = {**warning(), "enrichment_status": "complete", **additional}
+    result = await enricher.async_enrich(session, payload)
+    assert result["data"][0] == expected
+    assert await enricher.async_enrich(session, payload) == result
+    fetch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_empty_optional_fields_omitted_but_zero_warning_number_retained(fetch):
+    fetch.side_effect = None
+    fetch.return_value = {
+        "issue_time": None,
+        "summary": "",
+        "weather_situation": None,
+        "details": "",
+        "safety_advice": None,
+        "next_issue": "",
+        "validity_period": "",
+        "warning_url": None,
+        "warning_number": 0,
+        "river_heights": [],
+        "reference_links": [],
+    }
+    result = await WarningEnricher().async_enrich(MagicMock(), {"data": [warning()]})
+    assert result["data"][0] == {
+        **warning(),
+        "enrichment_status": "complete",
+        "warning_number": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_new_revision_removes_previously_available_sections(fetch):
+    fetch.side_effect = [
+        {
+            **detail("A"),
+            "warning_number": 2,
+            "safety_advice": "Advice.",
+            "river_heights": [{"location": "A", "height": 1.0, "unit": "m"}],
+        },
+        detail("A"),
+    ]
+    enricher = WarningEnricher()
+    session = MagicMock()
+    first = await enricher.async_enrich(session, {"data": [warning()]})
+    assert "river_heights" in first["data"][0]
+    updated = warning(title="Updated")
+    result = await enricher.async_enrich(session, {"data": [updated]})
+    assert result["data"][0] == {
+        **updated,
+        "enrichment_status": "complete",
+        "summary": "Bulletin A",
+    }
+
+
+@pytest.mark.asyncio
+async def test_nested_attributes_do_not_mutate_cache(fetch):
+    fetch.side_effect = None
+    fetch.return_value = {
+        **detail("A"),
+        "river_heights": [{"location": "Gauge A", "height": 1.0, "unit": "m"}],
+        "reference_links": [{"title": "BOM", "url": "https://www.bom.gov.au/"}],
+    }
+    enricher = WarningEnricher()
+    session = MagicMock()
+    payload = {"data": [warning()]}
+    result = await enricher.async_enrich(session, payload)
+    result["data"][0]["river_heights"][0]["height"] = 999
+    result["data"][0]["reference_links"].clear()
+    cached = await enricher.async_enrich(session, payload)
+    assert cached["data"][0]["river_heights"][0]["height"] == 1.0
+    assert len(cached["data"][0]["reference_links"]) == 1
+    fetch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_failure_after_expanded_bulletin_does_not_publish_stale_fields(fetch):
+    fetch.side_effect = [
+        {
+            **detail("A"),
+            "safety_advice": "Advice",
+            "warning_number": 5,
+            "reference_links": [{"title": "BOM", "url": "https://www.bom.gov.au/"}],
+        },
+        WarningBulletinError("Unavailable"),
+    ]
+    enricher = WarningEnricher()
+    session = MagicMock()
+    await enricher.async_enrich(session, {"data": [warning()]})
+    updated = warning(title="New revision")
+    result = await enricher.async_enrich(session, {"data": [updated]})
+    assert result["data"][0] == {**updated, "enrichment_status": "unavailable"}
+
+
+@pytest.mark.asyncio
+async def test_parsed_flood_and_failed_bulletin_in_same_refresh(monkeypatch):
+    from custom_components.bureau_of_meteorology.PyBoM.warning_bulletin import (
+        parse_warning_bulletin,
+    )
+
+    async def retrieve(session, warning_id):
+        if warning_id == "B":
+            raise WarningBulletinError("HTTP 503")
+        return parse_warning_bulletin(
+            {
+                "data": {
+                    "id": warning_id,
+                    "type": "flood_warning",
+                    "message": """<p>Flood Warning Number: 2</p><p>Flooding.</p>
+                <h3>Example River:</h3><p>Levels rising.</p>
+                <h3>Safety Advice</h3><p>Stay informed.</p>
+                <h3>Next Issue</h3><p>Tomorrow.</p>
+                <h3>Latest River Heights:</h3><table><tr><th>Location</th>
+                <th>River Height</th><th>Tendency</th><th>Time of Observation</th></tr>
+                <tr><td>Gauge A</td><td>1.5 m</td><td>Rising</td><td>Today</td></tr></table>
+                <p>Visit <a href="https://www.bom.gov.au/flood">BOM</a>.</p>""",
+                }
+            },
+            warning_id,
+        )
+
+    monkeypatch.setattr(module, "async_get_warning_bulletin", retrieve)
+    result = await WarningEnricher().async_enrich(
+        MagicMock(), {"data": [warning("A"), warning("B")]}
+    )
+    assert result["data"][0] == {
+        **warning("A"),
+        "enrichment_status": "complete",
+        "summary": "Flooding.",
+        "details": "Example River:\n\nLevels rising.",
+        "safety_advice": "Stay informed.",
+        "next_issue": "Tomorrow.",
+        "warning_number": 2,
+        "river_heights": [
+            {
+                "location": "Gauge A",
+                "height": 1.5,
+                "unit": "m",
+                "tendency": "Rising",
+                "observation_time": "Today",
+            }
+        ],
+        "reference_links": [{"title": "BOM", "url": "https://www.bom.gov.au/flood"}],
+    }
+    assert result["data"][1] == {**warning("B"), "enrichment_status": "unavailable"}
