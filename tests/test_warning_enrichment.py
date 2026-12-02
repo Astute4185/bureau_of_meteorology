@@ -1,9 +1,9 @@
 """Offline end-to-end enrichment regressions using the production collector."""
 
 import asyncio
-import sys
 from copy import deepcopy
 from pathlib import Path
+import sys
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -12,7 +12,14 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from warning_replay import (
+from custom_components.bureau_of_meteorology.PyBoM import (  # noqa: E402
+    collector as collector_module,
+    warning_enrichment,
+)
+from custom_components.bureau_of_meteorology.PyBoM.warning_bulletin import (  # noqa: E402
+    BulletinResult,
+)
+from warning_replay import (  # noqa: E402
     BULLETIN_URL,
     DETAIL_EXPECTED,
     DETAIL_MESSAGE,
@@ -22,26 +29,18 @@ from warning_replay import (
     FLOOD,
     FLOOD_DETAIL,
     FLOOD_ENRICHED,
-    SINGLE,
-    STORM,
-    STORM_DETAIL,
     Frame,
     ReplayClock,
     ReplaySession,
+    RIVER_EXPECTED,
+    RIVER_MESSAGE,
+    SINGLE,
+    STORM,
+    STORM_DETAIL,
     bulletin,
     enriched,
     legacy,
     replay,
-)
-
-from custom_components.bureau_of_meteorology.PyBoM import (
-    collector as collector_module,
-)
-from custom_components.bureau_of_meteorology.PyBoM import (
-    warning_enrichment,
-)
-from custom_components.bureau_of_meteorology.PyBoM.warning_bulletin import (
-    BulletinResult,
 )
 
 
@@ -200,3 +199,19 @@ async def test_existing_extended_fields_take_precedence(monkeypatch):
     actual = await warning_enrichment.async_enrich_warnings(None, original, ReplayClock().cache())
     assert actual == expected
     assert actual["data"][0]["reference_links"] is not original["data"][0]["reference_links"]
+
+
+@pytest.mark.asyncio
+async def test_nested_river_observations_are_isolated_from_cache(monkeypatch):
+    """A consumer cannot change cached gauge readings through returned attributes."""
+    cache = ReplayClock().cache()
+    payload = bulletin(DETAIL_WARNING, RIVER_MESSAGE)
+    fetch = AsyncMock(return_value=BulletinResult(warning_enrichment.BulletinStatus.SUCCESS, payload=payload))
+    monkeypatch.setattr(warning_enrichment.WarningBulletinFetcher, "async_fetch", fetch)
+    first = await warning_enrichment.async_enrich_warnings(None, DETAIL_SINGLE, cache)
+    assert first == RIVER_EXPECTED
+    first["data"][0]["river_heights"][0]["height"] = 99.0
+    first["data"][0]["river_heights"].clear()
+    second = await warning_enrichment.async_enrich_warnings(None, DETAIL_SINGLE, cache)
+    assert second == RIVER_EXPECTED
+    assert fetch.await_count == 1

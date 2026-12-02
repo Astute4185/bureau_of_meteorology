@@ -1,40 +1,43 @@
 """Extract structured, plain-text fields from a legacy warning bulletin."""
 
-import re
 from html.parser import HTMLParser
+import re
 from urllib.parse import urlsplit
 
-WarningFields = dict[str, str | int | list[dict[str, str]]]
+from .warning_river_heights import RiverHeight, parse_river_heights
+
+WarningFields = dict[str, str | int | list[dict[str, str]] | list[RiverHeight]]
 ENRICHMENT_FIELDS = (
     "summary", "weather_situation", "details", "safety_advice", "next_issue",
     "warning_number", "validity_period", "warning_url", "reference_links",
+    "river_heights",
 )
 
 _HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 _BLOCK_TAGS = _HEADINGS | {"p", "div", "section", "article", "li"}
 _IGNORED_TAGS = frozenset({"script", "style", "table", "svg", "template", "noscript"})
 _LABEL = re.compile(
-    r"^(warning summary|summary|weather situation)\s*(?::\s*(.*))?$", re.IGNORECASE
+    r"^(warning summary|summary|weather situation)\s*(?::\s*(.*))?$", re.I
 )
 _METADATA = re.compile(
-    r"^(issued\s+(?:at|on|by)\b|(?:\w+\s+)*warning number\s*:)", re.IGNORECASE
+    r"^(issued\s+(?:at|on|by)\b|(?:\w+\s+)*warning number\s*:)", re.I
 )
 _OTHER_SECTION = re.compile(
     r"^(?:.*\bsafety advice|next issue|latest river heights|warning details|"
     r"affected areas|locations (?:which|that|likely to)\b[^:]*|impact[s]?|"
     r"validity period|validity|valid for|reference links|further information)\s*(?::|$)",
-    re.IGNORECASE,
+    re.I,
 )
-_UNSAFE_TEXT = re.compile(r"<\s*/?\s*[a-zA-Z][^>]*>|\bdata:[^\s]*;base64,", re.IGNORECASE)
+_UNSAFE_TEXT = re.compile(r"<\s*/?\s*[a-zA-Z][^>]*>|\bdata:[^\s]*;base64,", re.I)
 
 _EXTENDED_LABEL = re.compile(
     r"^(warning details|details|(?:[a-z ]+ )?safety advice|next issue|"
-    r"validity period|validity|valid for)\s*(?::\s*(.*))?$", re.IGNORECASE
+    r"validity period|validity|valid for)\s*(?::\s*(.*))?$", re.I
 )
-_WARNING_NUMBER = re.compile(r"^(?:[a-z ]+ )?warning number\s*:\s*([0-9]{1,9})$", re.IGNORECASE)
+_WARNING_NUMBER = re.compile(r"^(?:[a-z ]+ )?warning number\s*:\s*([0-9]{1,9})$", re.I)
 _PRODUCT_ID = re.compile(r"ID[A-Z][0-9]{5}$")
 _PUBLIC_PATH = re.compile(r"/warning/[a-z0-9-]+/(ID[A-Z][0-9]{5})/?")
-_FLOOD_HEADING = re.compile(r"\b(?:river|creek|brook|catchment|stream|tributar(?:y|ies))\b", re.IGNORECASE)
+_FLOOD_HEADING = re.compile(r"\b(?:river|creek|brook|catchment|stream|tributar(?:y|ies))\b", re.I)
 
 
 def _safe_url(value: object) -> str | None:
@@ -332,4 +335,8 @@ def parse_warning_bulletin(payload: object) -> WarningFields:
                 break
     if url is not None:
         result["warning_url"] = url
+    if data.get("type") in ("flood_warning", "flood_watch") and (
+        observations := parse_river_heights(message)
+    ):
+        result["river_heights"] = observations
     return result
