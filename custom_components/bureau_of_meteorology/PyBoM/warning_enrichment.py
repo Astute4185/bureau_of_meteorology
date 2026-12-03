@@ -8,7 +8,7 @@ import aiohttp
 
 from .warning_bulletin import BulletinStatus, WarningBulletinFetcher
 from .warning_cache import WarningBulletinCache, is_expired, warning_revision
-from .warning_images import WarningImageCache
+from .warning_images import ImageCandidate, WarningImageCache
 from .warning_parser import ENRICHMENT_FIELDS, parse_warning_bulletin
 
 _LOGGER = logging.getLogger(__name__)
@@ -66,7 +66,7 @@ async def async_enrich_warnings(
                     fields = cache.fields.get(revision)
                     if fields is None and cache.can_request(revision):
                         try:
-                            candidates: list[str] = []
+                            candidates: list[ImageCandidate] = []
                             result = await fetcher.async_fetch(revision[0])
                             if (
                                 result.status is BulletinStatus.SUCCESS
@@ -100,7 +100,9 @@ async def async_enrich_warnings(
                     if not isinstance(warning, dict) or is_expired(warning, now):
                         continue
                     revision = warning_revision(warning)
-                    if revision is not None and (urls := image_cache.urls(revision)):
+                    if revision is not None and (images := image_cache.images(revision)):
+                        urls = [image["url"] for image in images]
+                        warning.setdefault("images", images)
                         warning.setdefault("image_urls", urls)
                         warning.setdefault("image_url", urls[0])
                         if (

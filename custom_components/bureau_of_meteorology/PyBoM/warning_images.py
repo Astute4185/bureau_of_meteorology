@@ -7,7 +7,7 @@ import tempfile
 from base64 import b64decode
 from binascii import Error as Base64Error
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from html.parser import HTMLParser
 from pathlib import Path
@@ -21,6 +21,7 @@ from .warning_cache import Revision, WarningBulletinCache, retry_delay
 _LOGGER = logging.getLogger(__name__)
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_IMAGES_PER_WARNING = 4
+MAX_IMAGE_METADATA_CHARS = 512
 MAX_EMBEDDED_CACHE_CHARS = 32 * 1024 * 1024
 MAX_CACHED_IMAGES = 32
 MAX_REQUESTS_PER_REFRESH = 8
@@ -92,34 +93,143 @@ def _reference_suffix(value: str) -> str | None:
     return _embedded_suffix(value) or _image_suffix(value)
 
 
+def _metadata_text(value: str | None) -> str | None:
+    """Return bounded plain text, never a data URI or raw markup."""
+    if not value or len(value) > MAX_IMAGE_METADATA_CHARS:
+        return None
+    if "data:" in value.lower() or "<" in value or ">" in value:
+        return None
+    text = " ".join(value.split())
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        return None
+    return text or None
+
+
+@dataclass(frozen=True)
+class ImageCandidate:
+    """An internal reference and its position in the source bulletin."""
+
+    source: str = field(repr=False)
+    sequence: int
+    title: str | None = None
+    alt_text: str | None = None
+    caption: str | None = None
+
+
+@dataclass
+class _Figure:
+    """Collect only an explicit caption for an unambiguous figure."""
+
+    start_sequence: int
+    indices: set[int] = field(default_factory=set)
+    ambiguous: bool = False
+    in_caption: bool = False
+    caption_seen: bool = False
+    caption_text: str = ""
+    caption_overflow: bool = False
+
+
 class _ImageLinks(HTMLParser):
-    """Collect explicit image references, not guessed product filenames."""
+    """Collect image references in HTML order, with explicit metadata only."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.urls: list[str] = []
+        self.candidates: list[ImageCandidate] = []
+        self._indices: dict[str, int] = {}
+        self._sequence = 0
         self._ignored: list[str] = []
+        self._figures: list[_Figure] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in {"script", "style", "template", "svg", "noscript"}:
             self._ignored.append(tag)
-        if self._ignored or len(self.urls) >= MAX_IMAGES_PER_WARNING:
+        if self._ignored:
             return
-        attr = "src" if tag == "img" else "href" if tag == "a" else None
-        if attr is not None:
-            value = dict(attrs).get(attr)
-            if value and value not in self.urls and (
-                _image_suffix(value) or (tag == "img" and _decode_embedded(value) is not None)
-            ):
-                self.urls.append(value)
+        if tag == "figure":
+            self._figures.append(_Figure(self._sequence + 1))
+            return
+        if tag == "figcaption" and self._figures:
+            figure = self._figures[-1]
+            if figure.caption_seen:
+                figure.ambiguous = True
+            figure.caption_seen = True
+            figure.in_caption = True
+            return
+        if tag not in {"img", "a"}:
+            return
+        attributes = dict(attrs)
+        value = attributes.get("src" if tag == "img" else "href")
+        if not value or (tag != "img" and not (tag == "a" and _image_suffix(value))):
+            return
+        # Count source references, even if rejected or deduplicated. Successful
+        # images retain their original position through failures and retries.
+        self._sequence += 1
+        index = self._indices.get(value)
+        if index is not None:
+            candidate = self.candidates[index]
+            self.candidates[index] = replace(
+                candidate,
+                title=candidate.title or _metadata_text(attributes.get("title")),
+                alt_text=candidate.alt_text or _metadata_text(attributes.get("alt")),
+            )
+        elif len(self.candidates) < MAX_IMAGES_PER_WARNING and (
+            _image_suffix(value) or (tag == "img" and _decode_embedded(value) is not None)
+        ):
+            index = len(self.candidates)
+            self._indices[value] = index
+            self.candidates.append(
+                ImageCandidate(
+                    source=value,
+                    sequence=self._sequence,
+                    title=_metadata_text(attributes.get("title")),
+                    alt_text=_metadata_text(attributes.get("alt")),
+                )
+            )
+        if self._figures:
+            figure = self._figures[-1]
+            if index is None:
+                figure.ambiguous = True
+            else:
+                figure.indices.add(index)
+
+    def handle_data(self, data: str) -> None:
+        if self._ignored or not self._figures:
+            return
+        figure = self._figures[-1]
+        if figure.in_caption and not figure.caption_overflow:
+            if len(figure.caption_text) + len(data) > MAX_IMAGE_METADATA_CHARS:
+                figure.caption_overflow = True
+                figure.caption_text = ""
+            else:
+                figure.caption_text += data
 
     def handle_endtag(self, tag: str) -> None:
-        if self._ignored and self._ignored[-1] == tag:
-            self._ignored.pop()
+        if self._ignored:
+            if self._ignored[-1] == tag:
+                self._ignored.pop()
+            return
+        if not self._figures:
+            return
+        if tag == "figcaption":
+            self._figures[-1].in_caption = False
+        elif tag == "figure":
+            figure = self._figures.pop()
+            if self._figures:
+                parent = self._figures[-1]
+                parent.indices.update(figure.indices)
+                parent.ambiguous |= figure.ambiguous
+            if figure.ambiguous or len(figure.indices) != 1 or figure.caption_overflow:
+                return
+            index = next(iter(figure.indices))
+            candidate = self.candidates[index]
+            if candidate.sequence >= figure.start_sequence and candidate.caption is None:
+                self.candidates[index] = replace(
+                    candidate, caption=_metadata_text(figure.caption_text)
+                )
 
 
-def discover_warning_images(payload: dict[str, Any]) -> list[str]:
-    """Find validated embedded raster images and explicit BOM HTTPS references."""
+def discover_warning_image_candidates(payload: dict[str, Any]) -> list[ImageCandidate]:
+    """Find supported references and their explicit source metadata."""
     data = payload.get("data")
     message = data.get("message") if isinstance(data, dict) else None
     if not isinstance(message, str):
@@ -127,7 +237,12 @@ def discover_warning_images(payload: dict[str, Any]) -> list[str]:
     parser = _ImageLinks()
     parser.feed(message)
     parser.close()
-    return parser.urls
+    return parser.candidates
+
+
+def discover_warning_images(payload: dict[str, Any]) -> list[str]:
+    """Return validated sources for existing standalone image diagnostics."""
+    return [candidate.source for candidate in discover_warning_image_candidates(payload)]
 
 
 def _valid_signature(body: bytes, suffix: str) -> bool:
@@ -195,29 +310,34 @@ class WarningImageCache:
         self._directory = self._parent / namespace
         self._prefix = f"/media/local/bureau_of_meteorology/{namespace}"
         self._executor = executor
-        self._candidates: dict[Revision, list[str]] = {}
+        self._candidates: dict[Revision, list[ImageCandidate]] = {}
         self._ready: dict[tuple[Revision, str], str] = {}
         self._retry_at: dict[tuple[Revision, str], float] = {}
         self._denied = False
         self._blocked_until = 0.0
 
-    async def async_discover(self, payload: dict[str, Any]) -> list[str]:
+    async def async_discover(self, payload: dict[str, Any]) -> list[ImageCandidate]:
         """Parse and validate image candidates outside the event loop."""
-        return await self._executor(discover_warning_images, payload)
+        return await self._executor(discover_warning_image_candidates, payload)
 
-    def remember(self, revision: Revision, urls: list[str]) -> None:
+    def remember(self, revision: Revision, images: list[ImageCandidate]) -> None:
         """Remember references only for a validated, matching bulletin revision."""
         # Bound the retained encoded data across active revisions. The source
         # is kept to allow local recovery if a cached image file is removed.
         budget = MAX_EMBEDDED_CACHE_CHARS - sum(
-            len(url)
-            for key, sources in self._candidates.items()
+            len(candidate.source)
+            for key, candidates in self._candidates.items()
             if key != revision
-            for url in sources
-            if url[:5].lower() == "data:"
+            for candidate in candidates
+            if candidate.source[:5].lower() == "data:"
         )
-        candidates: list[str] = []
-        for url in dict.fromkeys(urls):
+        candidates: list[ImageCandidate] = []
+        seen: set[str] = set()
+        for candidate in sorted(images, key=lambda image: image.sequence):
+            url = candidate.source
+            if url in seen:
+                continue
+            seen.add(url)
             if len(candidates) >= MAX_IMAGES_PER_WARNING:
                 break
             if _embedded_suffix(url):
@@ -226,7 +346,7 @@ class WarningImageCache:
                 budget -= len(url)
             elif not _image_suffix(url):
                 continue
-            candidates.append(url)
+            candidates.append(candidate)
         self._candidates[revision] = candidates
 
     def prune(self, active: set[Revision]) -> None:
@@ -282,9 +402,9 @@ class WarningImageCache:
         """Prune obsolete files and fetch bounded missing images once per revision."""
         self.prune(active)
         targets = [
-            (revision, url)
-            for revision, urls in self._candidates.items()
-            for url in urls
+            (revision, candidate.source)
+            for revision, candidates in self._candidates.items()
+            for candidate in candidates
         ][:MAX_CACHED_IMAGES]
         target_keys = set(targets)
         for mapping in (self._ready, self._retry_at):
@@ -336,13 +456,27 @@ class WarningImageCache:
             elif result.status == 429 or (result.status == 503 and result.retry_after is not None):
                 self._blocked_until = max(self._blocked_until, deadline)
 
+    def images(self, revision: Revision) -> list[dict[str, Any]]:
+        """Return fresh, ordered metadata for successfully stored images only."""
+        images: list[dict[str, Any]] = []
+        for candidate in self._candidates.get(revision, []):
+            name = self._ready.get((revision, candidate.source))
+            if name is None:
+                continue
+            image: dict[str, Any] = {
+                "sequence": candidate.sequence,
+                "url": f"{self._prefix}/{name}",
+                "content_type": _TYPES[Path(name).suffix],
+            }
+            for key in ("title", "alt_text", "caption"):
+                if (value := getattr(candidate, key)) is not None:
+                    image[key] = value
+            images.append(image)
+        return images
+
     def urls(self, revision: Revision) -> list[str]:
-        """Return only successfully stored local media URLs for this revision."""
-        return [
-            f"{self._prefix}/{name}"
-            for url in self._candidates.get(revision, [])
-            if (name := self._ready.get((revision, url))) is not None
-        ]
+        """Return only successfully stored local URLs in source order."""
+        return [image["url"] for image in self.images(revision)]
 
     async def async_clear(self) -> None:
         """Clean this entry's managed images on unload."""

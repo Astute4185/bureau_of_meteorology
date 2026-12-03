@@ -93,6 +93,13 @@ def message(*urls):
     return "<p>Summary: Synthetic warning.</p>" + "".join(f'<img src="{url}">' for url in urls)
 
 
+def remember(cache, revision, *sources):
+    cache.remember(
+        revision,
+        warning_images.discover_warning_image_candidates(payload(WARNING, message(*sources))),
+    )
+
+
 def files(root):
     return sorted(root.rglob("*.png"))
 
@@ -136,6 +143,9 @@ async def test_image_lifecycle_through_enrichment(tmp_path):
     assert row["enrichment_status"] == "complete"
     assert row["summary"] == "Synthetic warning."
     assert row["image_urls"] == [row["image_url"]]
+    assert row["images"] == [
+        {"sequence": 1, "url": row["image_url"], "content_type": "image/png"}
+    ]
     assert row["image_url"].startswith("/media/local/bureau_of_meteorology/")
     stored = files(tmp_path)
     assert len(stored) == 1 and stored[0].read_bytes() == PNG
@@ -176,7 +186,7 @@ async def test_images_not_enabled_by_default(tmp_path):
     cache = Clock().cache()
     session = Session((BULLETIN, Response(payload=payload(WARNING, message(IMAGE)))))
     row = (await async_enrich_warnings(session, warning_list(WARNING), cache))["data"][0]
-    assert "image_url" not in row and "image_urls" not in row
+    assert not {"images", "image_url", "image_urls"} & row.keys()
     assert session.requests == [BULLETIN]
     assert not files(tmp_path)
 
@@ -211,7 +221,7 @@ async def test_streaming_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(warning_images, "MAX_IMAGE_BYTES", len(PNG) - 1)
     cache = Clock().cache()
     images = warning_images.WarningImageCache(tmp_path, "entry")
-    images.remember(REVISION, [IMAGE])
+    remember(images, REVISION, IMAGE)
     await images.async_refresh(Session((IMAGE, Response())), {REVISION}, cache)
     assert not images.urls(REVISION) and not files(tmp_path)
 
@@ -222,7 +232,7 @@ async def test_image_access_restrictions(tmp_path, status):
     clock = Clock()
     cache = clock.cache()
     images = warning_images.WarningImageCache(tmp_path, "entry")
-    images.remember(REVISION, [IMAGE, SECOND])
+    remember(images, REVISION, IMAGE, SECOND)
     session = Session((IMAGE, Response(status=status, headers={"Retry-After": "1800"})))
     await images.async_refresh(session, {REVISION}, cache)
     assert session.requests == [IMAGE]
@@ -244,7 +254,7 @@ async def test_bulletin_access_denial_also_blocks_images(tmp_path):
     cache = Clock().cache()
     cache.access_denied = True
     images = warning_images.WarningImageCache(tmp_path, "entry")
-    images.remember(REVISION, [IMAGE])
+    remember(images, REVISION, IMAGE)
     await images.async_refresh(Session(), {REVISION}, cache)
     assert not files(tmp_path)
 
@@ -253,7 +263,7 @@ async def test_bulletin_access_denial_also_blocks_images(tmp_path):
 async def test_expired_warning_prunes_images(tmp_path):
     cache = Clock().cache()
     images = warning_images.WarningImageCache(tmp_path, "entry")
-    images.remember(REVISION, [IMAGE])
+    remember(images, REVISION, IMAGE)
     await images.async_refresh(Session((IMAGE, Response())), {REVISION}, cache)
     expired = {**WARNING, "expiry_time": "2026-01-01T00:00:00Z"}
     output = await async_enrich_warnings(Session(), warning_list(expired), cache, images)
@@ -267,7 +277,7 @@ async def test_entry_isolation_and_unload(tmp_path):
     first = warning_images.WarningImageCache(tmp_path, "first")
     second = warning_images.WarningImageCache(tmp_path, "second")
     for images in (first, second):
-        images.remember(REVISION, [IMAGE])
+        remember(images, REVISION, IMAGE)
         await images.async_refresh(Session((IMAGE, Response())), {REVISION}, cache)
     assert len(files(tmp_path)) == 2
     assert first.urls(REVISION) != second.urls(REVISION)
@@ -282,7 +292,7 @@ async def test_entry_isolation_and_unload(tmp_path):
 async def test_refresh_removes_previous_revision_after_restart(tmp_path):
     cache = Clock().cache()
     images = warning_images.WarningImageCache(tmp_path, "entry")
-    images.remember(REVISION, [IMAGE])
+    remember(images, REVISION, IMAGE)
     await images.async_refresh(Session((IMAGE, Response())), {REVISION}, cache)
     restarted = warning_images.WarningImageCache(tmp_path, "entry")
     await restarted.async_refresh(Session(), set(), Clock().cache())
@@ -308,7 +318,7 @@ async def test_local_storage_failure_does_not_remove_warning(tmp_path):
 async def test_cancellation_propagates(tmp_path):
     cache = Clock().cache()
     images = warning_images.WarningImageCache(tmp_path, "entry")
-    images.remember(REVISION, [IMAGE])
+    remember(images, REVISION, IMAGE)
 
     class CancelledSession:
         def get(self, *_args, **_kwargs):
@@ -365,7 +375,11 @@ async def test_actual_collector_image_lifecycle(tmp_path, embedded_source):
     else:
         assert len(first.requests) == 7 and first.requests[-1] == IMAGE
     original = deepcopy(collector.warnings_data)
-    assert original["data"][0]["image_url"]
+    row = original["data"][0]
+    assert row["image_url"]
+    assert row["images"] == [
+        {"sequence": 1, "url": row["image_url"], "content_type": "image/png"}
+    ]
     assert len(files(tmp_path)) == 1
     assert collector._cache["warnings"]["data"] == SINGLE
     second = ReplaySession(Frame(SINGLE, SINGLE), first=False)
@@ -410,8 +424,8 @@ async def test_image_limits_and_deferred_downloads(tmp_path, monkeypatch):
     cache = Clock().cache()
     images = warning_images.WarningImageCache(tmp_path, "entry")
     other_revision = ("TEST_OTHER", REVISION[1])
-    images.remember(REVISION, [IMAGE, SECOND])
-    images.remember(other_revision, ["https://www.bom.gov.au/example/other.png"])
+    remember(images, REVISION, IMAGE, SECOND)
+    remember(images, other_revision, "https://www.bom.gov.au/example/other.png")
     active = {REVISION, other_revision}
     await images.async_refresh(Session((IMAGE, Response())), active, cache)
     assert len(images.urls(REVISION)) == 1
@@ -426,7 +440,7 @@ async def test_image_limits_and_deferred_downloads(tmp_path, monkeypatch):
 async def test_missing_cached_file_is_retrieved_again(tmp_path):
     cache = Clock().cache()
     images = warning_images.WarningImageCache(tmp_path, "entry")
-    images.remember(REVISION, [IMAGE])
+    remember(images, REVISION, IMAGE)
     await images.async_refresh(Session((IMAGE, Response())), {REVISION}, cache)
     files(tmp_path)[0].unlink()
     session = Session((IMAGE, Response()))
@@ -482,6 +496,12 @@ async def test_four_embedded_images_lifecycle(tmp_path):
     row = output["data"][0]
     assert row["enrichment_status"] == "complete"
     assert len(row["image_urls"]) == 4
+    assert [image["sequence"] for image in row["images"]] == [1, 2, 3, 4]
+    assert [image["url"] for image in row["images"]] == row["image_urls"]
+    assert [
+        (tmp_path / url.removeprefix("/media/local/")).read_bytes()
+        for url in row["image_urls"]
+    ] == bodies
     assert row["image_url"] == row["image_urls"][0]
     assert {path.read_bytes() for path in files(tmp_path)} == set(bodies)
     assert "base64" not in repr(output)
@@ -507,7 +527,7 @@ async def test_four_embedded_images_lifecycle(tmp_path):
 async def test_embedded_storage_not_blocked_by_remote_rate_limit(tmp_path):
     cache = Clock().cache()
     images = warning_images.WarningImageCache(tmp_path, "entry")
-    images.remember(REVISION, [IMAGE, embedded()])
+    remember(images, REVISION, IMAGE, embedded())
     session = Session((IMAGE, Response(status=429, headers={"Retry-After": "1800"})))
     await images.async_refresh(session, {REVISION}, cache)
     assert session.requests == [IMAGE]
@@ -520,9 +540,104 @@ def test_embedded_memory_budget_and_prune(tmp_path, monkeypatch):
     monkeypatch.setattr(warning_images, "MAX_EMBEDDED_CACHE_CHARS", len(uri))
     images = warning_images.WarningImageCache(tmp_path, "entry")
     other = ("TEST_OTHER", REVISION[1])
-    images.remember(REVISION, [uri])
-    images.remember(other, [uri])
+    remember(images, REVISION, uri)
+    remember(images, other, uri)
     assert images._candidates[other] == []
     images.prune({other})
-    images.remember(other, [uri])
-    assert images._candidates[other] == [uri]
+    remember(images, other, uri)
+    assert [candidate.source for candidate in images._candidates[other]] == [uri]
+
+
+def test_image_metadata_from_explicit_html_only():
+    html = (
+        '<h3>Unrelated forecast heading</h3>'
+        f'<figure><a href="{IMAGE}"><img src="{IMAGE}" '
+        'alt="  Heatwave &amp; outlook  " title="Map one"></a>'
+        '<figcaption>Forecast <strong>period one</strong>.</figcaption></figure>'
+        f'<figure><figcaption>Period two</figcaption><img src="{SECOND}"></figure>'
+        '<img src="https://www.bom.gov.au/third.png">'
+    )
+    candidates = warning_images.discover_warning_image_candidates(payload(WARNING, html))
+    assert [(item.source, item.sequence) for item in candidates] == [
+        (IMAGE, 1), (SECOND, 3), ("https://www.bom.gov.au/third.png", 4)
+    ]
+    assert candidates[0].alt_text == "Heatwave & outlook"
+    assert candidates[0].title == "Map one"
+    assert candidates[0].caption == "Forecast period one."
+    assert candidates[1].caption == "Period two"
+    assert candidates[1].title is None and candidates[1].alt_text is None
+    assert candidates[2].caption is None and candidates[2].title is None
+
+
+def test_ambiguous_caption_not_assigned_to_individual_images():
+    html = (
+        f'<figure><img src="{IMAGE}"><img src="{SECOND}">'
+        '<figcaption>Group caption</figcaption></figure>'
+        '<figure><img src="https://www.bom.gov.au/third.png">'
+        '<img src="/unsupported.png"><figcaption>Another group</figcaption></figure>'
+    )
+    candidates = warning_images.discover_warning_image_candidates(payload(WARNING, html))
+    assert len(candidates) == 3
+    assert all(candidate.caption is None for candidate in candidates)
+
+
+def test_metadata_bounds_and_ignored_markup():
+    oversized = "x" * (warning_images.MAX_IMAGE_METADATA_CHARS + 1)
+    html = (
+        f'<figure><img src="{IMAGE}" title="{oversized}" alt="data:image/png;base64,AAAA">'
+        f'<figcaption>{oversized}</figcaption></figure>'
+        '<template><img src="https://www.bom.gov.au/ignored.png"></template>'
+        f'<figure><img src="{SECOND}" alt="&lt;script&gt;">'
+        '<figcaption>Safe <script>ignored</script>caption</figcaption></figure>'
+    )
+    first, second = warning_images.discover_warning_image_candidates(payload(WARNING, html))
+    assert first.title is None and first.alt_text is None and first.caption is None
+    assert second.alt_text is None and second.caption == "Safe caption"
+    assert second.sequence == 2
+
+
+@pytest.mark.asyncio
+async def test_sequence_survives_failed_image_and_later_retry(tmp_path):
+    clock = Clock()
+    cache = clock.cache()
+    images = warning_images.WarningImageCache(tmp_path, "entry")
+    source = warning_list(WARNING)
+    html = (
+        '<img src="data:image/png;base64,AAAA">'
+        f'<img src="{IMAGE}" alt="Earlier forecast">'
+        f'<figure><img src="{embedded()}" title="Later forecast">'
+        '<figcaption>Explicit caption</figcaption></figure>'
+    )
+    first = Session(
+        (BULLETIN, Response(payload=payload(WARNING, html))),
+        (IMAGE, Response(status=404)),
+    )
+    row = (await async_enrich_warnings(first, source, cache, images))["data"][0]
+    assert row["images"] == [
+        {
+            "sequence": 3,
+            "url": row["image_url"],
+            "content_type": "image/png",
+            "title": "Later forecast",
+            "caption": "Explicit caption",
+        }
+    ]
+    assert row["image_urls"] == [row["image_url"]]
+    assert first.requests == [BULLETIN, IMAGE]
+    clock.elapsed = 899
+    assert (await async_enrich_warnings(Session(), source, cache, images))["data"][0] == row
+    clock.elapsed = 900
+    retry = Session((IMAGE, Response()))
+    recovered = (await async_enrich_warnings(retry, source, cache, images))["data"][0]
+    assert retry.requests == [IMAGE]
+    assert [item["sequence"] for item in recovered["images"]] == [2, 3]
+    assert recovered["images"][0]["alt_text"] == "Earlier forecast"
+    assert recovered["images"][1] == row["images"][0]
+    assert recovered["image_urls"] == [item["url"] for item in recovered["images"]]
+    assert recovered["image_url"] == recovered["image_urls"][0]
+    assert "base64" not in repr(recovered)
+    # Mutating exposed metadata cannot corrupt cached candidate metadata.
+    expected = deepcopy(recovered)
+    recovered["images"][0]["alt_text"] = "Modified"
+    assert (await async_enrich_warnings(Session(), source, cache, images))["data"][0] == expected
+    assert "images" not in source["data"][0]
