@@ -8,13 +8,13 @@ from unittest.mock import AsyncMock
 import aiohttp
 import pytest
 
-from custom_components.bureau_of_meteorology.PyBoM import collector as collector_module
 from custom_components.bureau_of_meteorology.const import (
     ATTRIBUTION,
     COLLECTOR,
     COORDINATOR,
     WARNING_SENSOR_TYPES,
 )
+from custom_components.bureau_of_meteorology.PyBoM import collector as collector_module
 from custom_components.bureau_of_meteorology.sensor import WarningsSensor
 
 # Synthetic Stage 0 fixtures, with independent URL expectations for Darwin.

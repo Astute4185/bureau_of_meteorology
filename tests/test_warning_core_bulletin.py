@@ -98,15 +98,28 @@ def test_label_formats(message):
     [
         (
             '<h2>Flood Warning</h2><p class="date">Issued at 10 am</p><p>Flood Warning Number: 2</p><p>Water is rising.</p><h3>Safety Advice</h3><p>Stay safe.</p>',
-            {"summary": "Water is rising."},
+            {
+                "summary": "Water is rising.",
+                "warning_number": 2,
+                "safety_advice": "Stay safe.",
+            },
         ),
         (
             "<h2>Flood Warning</h2><p>Intro.</p><h3>Summary</h3><p>Explicit.</p>",
             {"summary": "Explicit."},
         ),
-        ("<h2>Flood Warning</h2><p>Flood Safety Advice: Stay safe.</p>", {}),
-        ("<p>Summary:</p><h3>Next Issue</h3><p>Tomorrow.</p>", {}),
-        ("<p>Weather Situation:</p><p>Details: Unrelated.</p>", {}),
+        (
+            "<h2>Flood Warning</h2><p>Flood Safety Advice: Stay safe.</p>",
+            {"safety_advice": "Stay safe."},
+        ),
+        (
+            "<p>Summary:</p><h3>Next Issue</h3><p>Tomorrow.</p>",
+            {"next_issue": "Tomorrow."},
+        ),
+        (
+            "<p>Weather Situation:</p><p>Details: Unrelated.</p>",
+            {"details": "Unrelated."},
+        ),
         (
             "<script>Summary: Fake.</script><table><tr><td>Summary: Fake.</td></tr></table><p>Summary: A &amp; B&nbsp;are <em>likely</em>.</p>",
             {"summary": "A & B are likely."},
@@ -300,3 +313,19 @@ async def test_unexpected_parser_failure_does_not_stop_other_warnings(
     assert await module.WarningBulletins().enrich(
         client, legacy(WARNING, OTHER)
     ) == legacy(WARNING, {**OTHER, **FIELDS})
+
+
+@pytest.mark.asyncio
+async def test_extended_links_are_isolated_from_cache_and_duplicate_warnings(clock):
+    cache = module.WarningBulletins()
+    message = '<p>Details: Example.</p><h3>Reference Links</h3><a href="https://example.invalid">Reference</a>'
+    client = session(Response(bulletin(message=message)))
+    base = legacy(WARNING, dict(WARNING))
+    output = await cache.enrich(client, base)
+    expected = [{"title": "Reference", "url": "https://example.invalid"}]
+    assert output["data"][0]["details"] == "Example."
+    assert output["data"][0]["reference_links"] == expected
+    output["data"][0]["reference_links"][0]["title"] = "Changed"
+    assert output["data"][1]["reference_links"] == expected
+    assert (await cache.enrich(client, base))["data"][0]["reference_links"] == expected
+    assert client.get.call_count == 1

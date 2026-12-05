@@ -167,5 +167,6 @@ class WarningBulletins:
             if fields:
                 for warning in warnings:
                     for key, value in fields.items():
-                        warning.setdefault(key, value)
+                        if key not in warning:
+                            warning[key] = deepcopy(value)
         return output

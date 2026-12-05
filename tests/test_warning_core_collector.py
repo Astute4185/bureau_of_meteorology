@@ -18,6 +18,7 @@ async def test_collector_enrichment_opt_in_and_stale_fallback(enabled, monkeypat
     )
     collector.locations_data = {"data": {"timezone": "Australia/Darwin"}}
     fresh = legacy(WARNING)
+    extended = {"details": "Synthetic details.", "warning_number": 7}
     stale = False
     requests = []
 
@@ -31,7 +32,16 @@ async def test_collector_enrichment_opt_in_and_stale_fallback(enabled, monkeypat
         def get(self, url, **kwargs):
             requests.append(url)
             assert kwargs["allow_redirects"] is False
-            return Response(bulletin())
+            return Response(
+                bulletin(
+                    message=(
+                        "<p>Summary: Synthetic flood.</p>"
+                        "<p>Weather Situation: A trough.</p>"
+                        "<p>Details: Synthetic details.</p>"
+                        "<p>Warning Number: 7</p>"
+                    )
+                )
+            )
 
     async def fetch(_session, _url, key):
         if key == "warnings":
@@ -47,7 +57,7 @@ async def test_collector_enrichment_opt_in_and_stale_fallback(enabled, monkeypat
 
     monkeypatch.setattr(module.aiohttp, "ClientSession", lambda **kwargs: Session())
     monkeypatch.setattr(collector, "_fetch_with_retry", AsyncMock(side_effect=fetch))
-    expected = legacy({**WARNING, **FIELDS}) if enabled else fresh
+    expected = legacy({**WARNING, **FIELDS, **extended}) if enabled else fresh
     await collector.async_update(no_throttle=True)
     assert collector.warnings_data == expected
     assert collector._cache["warnings"]["data"] == fresh
