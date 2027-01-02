@@ -1400,6 +1400,108 @@ async def test_warning_transport_failure_retains_existing_global_failure_behavio
     assert collector.warnings_data == old_warnings
 
 
+@pytest.mark.parametrize(
+    "warnings",
+    [
+        [],
+        [{"id": "synthetic-1", "type": "WST", "severity_code": ["STD"]}],
+        [{"id": "synthetic-1", "type": "WHW", "severity_code": ["CAN"]}],
+    ],
+    ids=["empty", "active", "cancelled"],
+)
+@pytest.mark.parametrize("failure", ["malformed", "unreachable"])
+@pytest.mark.asyncio
+async def test_warning_sensor_publishes_freshness_for_unchanged_lists(
+    monkeypatch, warnings, failure
+):
+    client = FakeApiClient()
+    payload = {"warnings": warnings}
+    client.warnings = AsyncMock(return_value=payload)
+    collector = NewApiCollector(client, "p1", -12.46, 130.84)
+    coordinator = SimpleNamespace(last_update_success=True, data={})
+    sensor = WarningsSensor(
+        {"collector": collector, "coordinator": coordinator},
+        "Home",
+        "warnings",
+        WARNING_SENSOR_TYPES[0],
+    )
+    clock = 1000
+    wall_time = datetime.now(UTC).timestamp()
+    timestamp = "2026-07-21T11:00:00Z"
+    monkeypatch.setattr(
+        "custom_components.bureau_of_meteorology.PyBoM.new_collector.time",
+        SimpleNamespace(monotonic=lambda: clock, time=lambda: wall_time),
+    )
+    monkeypatch.setattr(NewApiPayloadMapper, "_timestamp", lambda: timestamp)
+    monkeypatch.setattr(
+        "custom_components.bureau_of_meteorology.PyBoM.new_collector.asyncio.sleep",
+        AsyncMock(),
+    )
+    published = []
+
+    def write_state():
+        published.append(
+            (sensor.available, copy.deepcopy(sensor.extra_state_attributes))
+        )
+
+    monkeypatch.setattr(sensor, "async_write_ha_state", write_state)
+
+    async def refresh():
+        coordinator.data = await collector.async_update()
+        sensor._handle_coordinator_update()
+
+    await refresh()
+    assert sensor.state == len(warnings)
+    assert len(published) == 1
+    assert published[-1][0] is True
+    assert published[-1][1]["response_timestamp"] == timestamp
+    first_warnings = published[-1][1]["warnings"]
+
+    # A new successful retrieval of the same list must publish its timestamp.
+    clock += 300
+    timestamp = "2026-07-21T11:05:00Z"
+    await refresh()
+    assert len(published) == 2
+    assert published[-1][0] is True
+    assert published[-1][1]["response_timestamp"] == timestamp
+    assert published[-1][1]["warnings"] == first_warnings
+
+    # A throttled update must neither fetch nor publish new freshness metadata.
+    clock += 299
+    timestamp = "2026-07-21T11:09:59Z"
+    await refresh()
+    assert client.warnings.await_count == 2
+    assert len(published) == 2
+    assert collector.warnings_data["metadata"]["response_timestamp"] == (
+        "2026-07-21T11:05:00Z"
+    )
+
+    # Failed retrieval retains the prior snapshot but makes it unavailable.
+    clock += 1
+    timestamp = "2026-07-21T11:10:00Z"
+    if failure == "malformed":
+        client.warnings.return_value = {"warnings": None}
+    else:
+        client.warnings.side_effect = aiohttp.ClientConnectionError("offline")
+    await refresh()
+    assert len(published) == 3
+    assert published[-1][0] is False
+    assert published[-1][1] == published[-2][1]
+    assert collector.warnings_update_success is False
+
+    # Recovery with identical content must publish availability and freshness.
+    clock += 300
+    timestamp = "2026-07-21T11:15:00Z"
+    client.warnings.side_effect = None
+    client.warnings.return_value = payload
+    await refresh()
+    assert len(published) == 4
+    assert published[-1][0] is True
+    assert published[-1][1]["response_timestamp"] == timestamp
+    assert published[-1][1]["warnings"] == first_warnings
+    assert collector.warnings_update_success is True
+
+
 @pytest.mark.asyncio
 async def test_warning_duplicate_ids_throttle_invalid_list_and_clear(monkeypatch):
     client = FakeApiClient()

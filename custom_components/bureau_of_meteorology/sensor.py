@@ -137,6 +137,8 @@ async def async_setup_entry(
 class SensorBase(CoordinatorEntity[BomDataUpdateCoordinator], SensorEntity):
     """Base representation of a BOM Sensor."""
 
+    _include_response_timestamp = False
+
     def __init__(
         self,
         hass_data,
@@ -176,7 +178,8 @@ class SensorBase(CoordinatorEntity[BomDataUpdateCoordinator], SensorEntity):
     def _update_callback(self) -> None:
         state = self.state
         attributes = deepcopy(self.extra_state_attributes or {})
-        attributes.pop("response_timestamp", None)
+        if not self._include_response_timestamp:
+            attributes.pop("response_timestamp", None)
         signature = (self.available, state, attributes)
         if signature == self._last_state_signature:
             return
@@ -436,6 +439,9 @@ class ForecastSensor(SensorBase):
 
 class WarningsSensor(SensorBase):
     """Representation of a BOM Warnings Sensor."""
+
+    # Consumers use this timestamp to determine whether warnings are current.
+    _include_response_timestamp = True
 
     def __init__(
         self,
